@@ -88,24 +88,61 @@ def test_index_reuses_nodes_by_index_and_updates_item_accessors():
         title="Demo",
     )
     index_node = cast(Any, mount.node).children[0]
-    first = index_node.instances[0]
+    first = index_node.active[0]
 
-    assert first.widget.props["text"] == "0:a"
-    assert index_node.instances[1].widget.props["text"] == "1:b"
+    assert first.rendered.widget.props["text"] == "0:a"
+    assert index_node.active[1].rendered.widget.props["text"] == "1:b"
 
     set_items(["x", "y", "z"])
 
-    assert index_node.instances[0] is first
-    assert first.widget.props["text"] == "0:x"
-    assert index_node.instances[1].widget.props["text"] == "1:y"
-    assert index_node.instances[2].widget.props["text"] == "2:z"
+    assert index_node.active[0] is first
+    assert first.rendered.widget.props["text"] == "0:x"
+    assert index_node.active[1].rendered.widget.props["text"] == "1:y"
+    assert index_node.active[2].rendered.widget.props["text"] == "2:z"
 
-    stale = index_node.instances[2]
+    stale = index_node.active[2]
     set_items(["q"])
 
-    assert index_node.instances == [first]
-    assert first.widget.props["text"] == "0:q"
+    assert index_node.active == [first]
+    assert first.rendered.widget.props["text"] == "0:q"
     assert stale.widget is None
+
+
+def test_index_owns_fallback_and_per_index_cleanup():
+    items, set_items = reactive.create_signal(cast(Any, []))
+    events = []
+
+    def render(item, index):
+        runtime.on_cleanup(lambda: events.append(f"row:{index}"))
+        return tk.Label(text=lambda: item())
+
+    def fallback():
+        runtime.on_mount(lambda: events.append("fallback:mount"))
+        runtime.on_cleanup(lambda: events.append("fallback:cleanup"))
+        return tk.Label(text="Empty")
+
+    mount = runtime.create_root(
+        lambda: control.Index(items, render, fallback=fallback),
+        title="Demo",
+    )
+    index_node = cast(Any, mount.node).children[0]
+
+    assert index_node.active[0].rendered.widget.props["text"] == "Empty"
+    assert events == ["fallback:mount"]
+
+    set_items(["a", "b"])
+    assert events == ["fallback:mount", "fallback:cleanup"]
+
+    set_items(["next"])
+    assert events == ["fallback:mount", "fallback:cleanup", "row:1"]
+
+    mount.dispose()
+    assert events == [
+        "fallback:mount",
+        "fallback:cleanup",
+        "row:1",
+        "row:0",
+    ]
 
 
 def test_for_mounts_repeated_children_as_fragment():
