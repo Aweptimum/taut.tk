@@ -7,13 +7,13 @@ from inspect import signature
 from typing import Any
 from typing import cast
 
-from . import reactive as reactive_api
 from .reactive import Accessor
 from .reactive import create_signal
 from .reactive import index_array
 from .reactive import is_signal
 from .reactive import map_array
 from .reactive import to_accessor
+from .reactive.arrays import _call_map_fn
 from .runtime import MountedNode
 from .runtime import Node
 from .runtime import Owner
@@ -142,7 +142,7 @@ class ForNode(MountedNode):
     def map_item(self, item: Any, index: Accessor[int]) -> _ScopedNode:
         owner = get_current_owner()
         assert owner is not None
-        rendered = normalize_child(reactive_api._call_map_fn(self.render, item, index))
+        rendered = normalize_child(_call_map_fn(self.render, item, index))
         return _ScopedNode(rendered, owner=owner)
 
     def map_fallback(self) -> _ScopedNode:
@@ -261,7 +261,7 @@ class IndexNode(MountedNode):
     def map_item(self, item: Accessor[Any], index: int) -> _ScopedNode:
         owner = get_current_owner()
         assert owner is not None
-        rendered = normalize_child(reactive_api._call_map_fn(self.render, item, index))
+        rendered = normalize_child(_call_map_fn(self.render, item, index))
         return _ScopedNode(rendered, owner=owner)
 
     def map_fallback(self) -> _ScopedNode:
