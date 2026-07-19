@@ -118,8 +118,24 @@ def _map_item_key(item: Any) -> Any:
     return _ObjectIdentity(item)
 
 
-def _call_map_fn(map_fn: Callable[..., U], item: Any, index: Accessor[int]) -> U:
-    """Pass the index accessor while allowing Python one-argument callbacks."""
+def _same_index_item(left: Any, right: Any) -> bool:
+    """Return the Python equivalent of JavaScript strict item equality."""
+
+    left_type = type(left)
+    right_type = type(right)
+    if left is None or right is None:
+        return left is right
+    if left_type is bool or right_type is bool:
+        return left_type is right_type and left == right
+    if left_type in (int, float) and right_type in (int, float):
+        return bool(left == right)
+    if left_type is right_type and left_type in (str, bytes):
+        return bool(left == right)
+    return left is right
+
+
+def _call_map_fn(map_fn: Callable[..., U], item: Any, index: Any) -> U:
+    """Pass mapping metadata while allowing Python one-argument callbacks."""
 
     try:
         parameters = signature(map_fn).parameters.values()
@@ -281,6 +297,145 @@ def map_array[T, U](
 
     mapped = _MappedArray(source, map_fn, fallback)
     return create_memo(mapped)
+
+
+@dataclass
+class _IndexEntry(Generic[T, U]):
+    item: T
+    value: U
+    owner: Any
+    accessor: Accessor[T]
+    set_item: Callable[[T], None]
+
+
+@dataclass
+class _OwnedValue(Generic[U]):
+    value: U
+    owner: Any
+
+
+class _IndexedArray(Generic[T, U]):
+    def __init__(
+        self,
+        source: Callable[[], Iterable[T] | Literal[False] | None],
+        map_fn: Callable[..., U],
+        fallback: Callable[[], U] | None,
+    ) -> None:
+        from .runtime import get_current_owner
+
+        self.source = source
+        self.map_fn = map_fn
+        self.fallback = fallback
+        self.owner = get_current_owner()
+        self.entries: list[_IndexEntry[T, U]] = []
+        self.fallback_entry: _OwnedValue[U] | None = None
+        self.disposed = False
+        if self.owner is not None:
+            self.owner.cleanup(self.dispose)
+
+    def __call__(self) -> list[U]:
+        if self.disposed:
+            return []
+        source = self.source()
+        items = [] if source is None or source is False else list(source)
+        return untrack(lambda: self.reconcile(items))
+
+    def reconcile(self, items: list[T]) -> list[U]:
+        if not items:
+            return self.show_fallback()
+
+        self.dispose_fallback()
+        retained = min(len(items), len(self.entries))
+        for index in range(retained):
+            entry = self.entries[index]
+            item = items[index]
+            if not _same_index_item(entry.item, item):
+                entry.item = item
+                entry.set_item(item)
+
+        previous_length = len(self.entries)
+        try:
+            for index in range(previous_length, len(items)):
+                self.entries.append(self.create_entry(items[index], index))
+        except Exception:
+            for entry in reversed(self.entries[previous_length:]):
+                entry.owner.dispose()
+            del self.entries[previous_length:]
+            raise
+
+        for entry in reversed(self.entries[len(items) :]):
+            entry.owner.dispose()
+        del self.entries[len(items) :]
+        return [entry.value for entry in self.entries]
+
+    def create_entry(self, item: T, index: int) -> _IndexEntry[T, U]:
+        from .runtime import Owner
+        from .runtime import use_owner
+
+        owner = Owner(parent=self.owner)
+        signal = Signal(item, equal=_same_index_item)
+        accessor = Accessor(signal)
+        try:
+            with use_owner(owner):
+                value = _call_map_fn(self.map_fn, accessor, index)
+        except Exception:
+            owner.dispose()
+            raise
+        return _IndexEntry(item, value, owner, accessor, signal.set)
+
+    def show_fallback(self) -> list[U]:
+        for entry in reversed(self.entries):
+            entry.owner.dispose()
+        self.entries.clear()
+
+        if self.fallback is None:
+            return []
+        if self.fallback_entry is None:
+            from .runtime import Owner
+            from .runtime import use_owner
+
+            owner = Owner(parent=self.owner)
+            try:
+                with use_owner(owner):
+                    value = self.fallback()
+            except Exception:
+                owner.dispose()
+                raise
+            self.fallback_entry = _OwnedValue(value, owner)
+        return [self.fallback_entry.value]
+
+    def dispose_fallback(self) -> None:
+        if self.fallback_entry is None:
+            return
+        self.fallback_entry.owner.dispose()
+        self.fallback_entry = None
+
+    def dispose(self) -> None:
+        if self.disposed:
+            return
+        self.disposed = True
+        for entry in reversed(self.entries):
+            entry.owner.dispose()
+        self.entries.clear()
+        self.dispose_fallback()
+
+
+def index_array[T, U](
+    source: Callable[[], Iterable[T] | Literal[False] | None],
+    map_fn: Callable[..., U],
+    *,
+    fallback: Callable[[], U] | None = None,
+) -> Accessor[list[U]]:
+    """Reactively map a list while retaining results by index.
+
+    The mapping callback receives a reactive item accessor and its fixed numeric
+    index. Its reads are untracked, and each mapped value owns an independently
+    disposable lifecycle scope. Empty, ``None``, and ``False`` sources use
+    ``fallback``.
+    """
+
+    indexed = _IndexedArray(source, map_fn, fallback)
+    return create_memo(indexed)
 
 
 def create_selector[T, U](

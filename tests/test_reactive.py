@@ -148,6 +148,105 @@ def test_map_array_disposes_removed_values_and_owns_fallback():
     assert cleanups == [first, second, "fallback", first]
 
 
+def test_index_array_reuses_values_by_index_and_updates_item_accessors():
+    first = object()
+    second = object()
+    source, set_source = reactive.create_signal(cast(Any, [first, second]))
+    owner = runtime.Owner()
+    created = []
+
+    def mapper(item, index):
+        value = {"item": item, "index": index}
+        created.append(value)
+        return value
+
+    with runtime.use_owner(owner):
+        indexed = reactive.index_array(source, mapper)
+
+    initial = indexed()
+
+    assert [value["item"]() for value in initial] == [first, second]
+    assert [value["index"] for value in initial] == [0, 1]
+
+    set_source([second, first, object()])
+    updated = indexed()
+
+    assert updated[:2] == initial
+    assert [value["item"]() for value in updated[:2]] == [second, first]
+    assert len(created) == 3
+
+    owner.dispose()
+
+
+def test_index_array_updates_equal_but_distinct_object_items():
+    first = {"name": "same"}
+    replacement = {"name": "same"}
+    source, set_source = reactive.create_signal([first])
+
+    indexed = reactive.index_array(source, lambda item: item)
+    item = indexed()[0]
+
+    assert first == replacement
+    assert first is not replacement
+
+    set_source([replacement])
+
+    assert indexed()[0] is item
+    assert item() is replacement
+
+
+def test_index_array_disposes_removed_values_and_owns_fallback():
+    source, set_source = reactive.create_signal(cast(Any, ["a", "b"]))
+    owner = runtime.Owner()
+    cleanups = []
+
+    def mapper(item: reactive.Accessor[str], index: int) -> Any:
+        runtime.on_cleanup(lambda: cleanups.append(index))
+        return item
+
+    def fallback():
+        runtime.on_cleanup(lambda: cleanups.append("fallback"))
+        return "empty"
+
+    with runtime.use_owner(owner):
+        indexed = reactive.index_array(source, mapper, fallback=fallback)
+
+    assert [item() for item in indexed()] == ["a", "b"]
+
+    set_source(["next"])
+    assert [item() for item in indexed()] == ["next"]
+    assert cleanups == [1]
+
+    set_source(None)
+    assert indexed() == ["empty"]
+    assert cleanups == [1, 0]
+
+    set_source(["again"])
+    assert [item() for item in indexed()] == ["again"]
+    assert cleanups == [1, 0, "fallback"]
+
+    owner.dispose()
+
+    assert cleanups == [1, 0, "fallback", 0]
+
+
+def test_index_array_mapper_is_untracked():
+    source = reactive.create_signal(["row"])[0]
+    incidental, set_incidental = reactive.create_signal("first")
+    calls = []
+
+    indexed = reactive.index_array(
+        source,
+        lambda item: calls.append((item(), incidental())) or item,
+    )
+
+    initial = indexed()
+    set_incidental("second")
+
+    assert indexed() == initial
+    assert calls == [("row", "first")]
+
+
 def test_on_tracks_only_explicit_source():
     source, set_source = reactive.create_signal("a")
     incidental, set_incidental = reactive.create_signal(0)
