@@ -9,11 +9,10 @@ from typing import cast
 
 from . import reactive as reactive_api
 from .reactive import Accessor
-from .reactive import Mutator
 from .reactive import create_signal
+from .reactive import index_array
 from .reactive import is_signal
 from .reactive import map_array
-from .reactive import read
 from .reactive import to_accessor
 from .runtime import MountedNode
 from .runtime import Node
@@ -84,20 +83,26 @@ class _ScopedNode(MountedNode):
         self.rendered = rendered
         self.fragment_children = MutableList([rendered], wrap=False)
         self.disposed = False
+        self.owner.cleanup(self._dispose)
 
     def mount(self, parent: Any | None) -> Any:
+        if self.disposed:
+            return None
         self.widget = parent
         self.owner.run_mounts()
         return parent
 
     def unmount(self) -> None:
+        self.owner.dispose()
+        self._dispose()
+
+    def _dispose(self) -> None:
         if self.disposed:
             return
         self.disposed = True
-        self.owner.dispose()
-        self.rendered.unmount()
-        self.fragment_children.replace([])
         self.widget = None
+        self.fragment_children.replace([])
+        self.rendered.unmount()
 
 
 class ForNode(MountedNode):
@@ -223,13 +228,21 @@ class IndexNode(MountedNode):
     def __init__(
         self,
         each: Any,
-        render: Callable[[Any, int], Any],
+        render: Callable[..., Any],
+        *,
+        fallback: Callable[[], Any] | Any | None = None,
     ) -> None:
         super().__init__()
         self.each = to_accessor(each)
         self.render = render
-        self.items: list[tuple[Accessor[Any], Mutator[Any]]] = []
-        self.instances: list[Node] = []
+        self.fallback = fallback
+        with use_owner(self.owner):
+            self.indexed = index_array(
+                self.each,
+                self.map_item,
+                fallback=self.map_fallback if fallback is not None else None,
+            )
+        self.active: list[_ScopedNode] = []
         self.fragment_children = MutableList[Node](wrap=False)
 
     def mount(self, parent: Any | None) -> Any:
@@ -242,31 +255,25 @@ class IndexNode(MountedNode):
     def update(self) -> None:
         if self.widget is None:
             return
+        self.active = self.indexed()
+        self.fragment_children.replace(self.active)
 
-        items = list(read(self.each))
-        for index in range(len(items), len(self.instances)):
-            self.instances[index].unmount()
+    def map_item(self, item: Accessor[Any], index: int) -> _ScopedNode:
+        owner = get_current_owner()
+        assert owner is not None
+        rendered = normalize_child(reactive_api._call_map_fn(self.render, item, index))
+        return _ScopedNode(rendered, owner=owner)
 
-        self.instances = self.instances[: len(items)]
-        self.items = self.items[: len(items)]
-
-        for index, item in enumerate(items):
-            if index < len(self.items):
-                _accessor, mutate = self.items[index]
-                mutate(item)
-                continue
-
-            accessor, mutate = create_signal(item)
-            self.items.append((accessor, mutate))
-            node = normalize_child(self.render(accessor, index))
-            self.instances.append(node)
-        self.fragment_children.replace(self.instances)
+    def map_fallback(self) -> _ScopedNode:
+        owner = get_current_owner()
+        assert owner is not None
+        child = self.fallback() if callable(self.fallback) else self.fallback
+        return _ScopedNode(normalize_child(child), owner=owner)
 
     def unmount(self) -> None:
-        for node in reversed(self.instances):
+        for node in reversed(self.active):
             node.unmount()
-        self.instances.clear()
-        self.items.clear()
+        self.active.clear()
         self.fragment_children.replace([])
         self.owner.dispose()
         self.widget = None
@@ -502,9 +509,11 @@ def Switch(
 
 def Index(
     each: Any,
-    render: Callable[[Any, int], Any],
+    render: Callable[..., Any],
+    *,
+    fallback: Callable[[], Any] | Any | None = None,
 ) -> IndexNode:
-    return IndexNode(each, render)
+    return IndexNode(each, render, fallback=fallback)
 
 
 def Dynamic(component: Any, **props: Any) -> DynamicNode:
