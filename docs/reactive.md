@@ -24,6 +24,7 @@ from taut.reactive import create_signal
 from taut.reactive import is_accessor
 from taut.reactive import is_mutator
 from taut.reactive import is_signal
+from taut.reactive import index_array
 from taut.reactive import map_array
 from taut.reactive import on
 from taut.reactive import read
@@ -128,6 +129,30 @@ inside it do not become dependencies of the list mapping. Empty, `None`, and
 
 `For` uses `map_array` internally and adapts its mapped values into transparent
 mountable nodes.
+
+## `index_array`
+
+`index_array(source, map_fn, fallback=None)` reactively maps a source list by
+position:
+
+```python
+rows = index_array(
+    todos,
+    lambda todo, index: {
+        "todo": todo,
+        "position": index,
+    },
+    fallback=lambda: {"empty": True},
+)
+```
+
+Mapped values remain fixed at their original indices. The callback receives a
+reactive item accessor and a plain numeric index, so replacing or reordering
+source items updates those accessors without recreating the mapped values.
+
+Each index and the optional fallback have independent cleanup scopes. Mapping
+callbacks are untracked, and empty, `None`, and `False` sources produce the
+fallback value. `Index` uses `index_array` internally.
 
 ## `create_effect`
 

@@ -93,18 +93,22 @@ index accessors, fallback ownership, and per-item cleanup.
 
 ## `Index`
 
-`Index(each, render)` keeps child nodes stable by index and gives the render
-function an item accessor plus the numeric index.
+`Index(each, render, fallback=None)` keeps child nodes stable by index and gives
+the render function an item accessor plus the numeric index.
 
 ```python
 Index(
     items,
     lambda item, index: tk.Label(text=lambda: f"{index}: {item()}"),
+    fallback=lambda: tk.Label(text="Empty"),
 )
 ```
 
 Use `Index` when positions are stable and item values change. Use `For` when
 item identity matters more than position.
+
+`Index` uses the public `taut.reactive.index_array` utility for reactive item
+accessors, fallback ownership, and per-index cleanup.
 
 ## `Switch` And `Match`
 
