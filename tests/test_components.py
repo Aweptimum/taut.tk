@@ -26,9 +26,7 @@ def test_function_component_keeps_local_reactive_state_alive():
         count, set_count = reactive.create_signal(0)
         return layout.VStack(
             tk.Label(text=lambda: f"{props.title()}: {count()}"),
-            tk.Button(
-                text="Increment", command=lambda: set_count(lambda n: n + 1)
-            ),
+            tk.Button(text="Increment", command=lambda: set_count(lambda n: n + 1)),
         )
 
     mount = runtime.create_root(lambda: Counter(title="Count"), title="Demo")
@@ -84,6 +82,42 @@ def test_function_component_lifecycle_helpers_are_owned():
     set_value("again")
 
     assert events == ["effect:hello", "mount", "effect:world", "cleanup"]
+
+
+def test_on_mount_inside_effect_follows_the_effect_execution():
+    value, set_value = reactive.create_signal("first")
+    events = []
+
+    @component
+    def Tracker(props):
+        def track():
+            current = props.value()
+
+            def mounted():
+                events.append(f"mount:{current}")
+                return lambda: events.append(f"cleanup:{current}")
+
+            runtime.on_mount(mounted)
+
+        runtime.create_effect(track)
+        return tk.Label(text=props.value)
+
+    mount = runtime.create_root(lambda: Tracker(value=value), title="Demo")
+
+    assert events == ["mount:first"]
+
+    set_value("second")
+
+    assert events == ["mount:first", "cleanup:first", "mount:second"]
+
+    mount.dispose()
+
+    assert events == [
+        "mount:first",
+        "cleanup:first",
+        "mount:second",
+        "cleanup:second",
+    ]
 
 
 def test_function_component_props_can_be_typed_with_protocol():
@@ -209,7 +243,9 @@ def test_function_component_can_return_control_fragment_into_parent_layout():
 
     set_items(["two", "three"])
 
-    visible_text = [child.props["text"] for child in stack.children if not child.destroyed]
+    visible_text = [
+        child.props["text"] for child in stack.children if not child.destroyed
+    ]
     assert "one" not in visible_text
     assert "two" in visible_text
     assert "three" in visible_text

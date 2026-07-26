@@ -32,7 +32,7 @@ from taut.reactive import to_accessor
 from taut.reactive import untrack
 ```
 
-Import owned effect and lifecycle helpers from `taut.runtime`:
+Import owned effects and lifecycle helpers from `taut.runtime`:
 
 ```python
 from taut.runtime import create_effect
@@ -163,8 +163,24 @@ tracks reactive reads, and reruns when those reads change.
 create_effect(lambda: print("count", count()))
 ```
 
-Effects are owned by the current component/root scope and are disposed when that
-owner is unmounted.
+The effect itself is owned by the current component/root scope and is disposed
+when that owner is unmounted. Each execution also has a child owner. Before the
+effect reruns, that execution owner is disposed, which runs its cleanup and
+disposes effects or mapped arrays created during that execution:
+
+```python
+def track_count():
+    current = count()
+    on_cleanup(lambda: print("finished", current))
+
+create_effect(track_count)
+```
+
+An effect callback may alternatively accept a cleanup registrar or return a
+cleanup callable. All three forms belong to the current execution.
+
+See [Effect Ownership and Lifecycle](effect-lifecycle.md) for a diagram and a
+step-by-step example of mounting, rerunning, scheduling, and disposal.
 
 ## Lifecycle Helpers
 
@@ -181,7 +197,9 @@ on_cleanup(lambda: print("disposed"))
 ```
 
 Lifecycle helpers must be called inside a taut.tk owner, such as during
-component rendering or an owned effect.
+component rendering or an owned effect. Cleanup registered during an effect
+belongs to that execution, so it runs before the next execution as well as when
+the containing component is disposed.
 
 ## `create_selector`
 

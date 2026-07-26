@@ -63,6 +63,7 @@ class Owner:
     effects: list[Effect] = field(default_factory=list)
     mounts: list[Callable[[], Any]] = field(default_factory=list)
     mounted: bool = False
+    _mount_scope: bool = field(default=True, repr=False, compare=False, kw_only=True)
 
     def effect(
         self, fn: Callable[..., Any], *, accepts_cleanup: bool | None = None
@@ -70,27 +71,23 @@ class Owner:
         if accepts_cleanup is None:
             accepts_cleanup = len(signature(fn).parameters) >= 1
 
-        # Change definition of run for benefit of reaktive.Effect
-        # reaktiv.Effect also inspects the signature length
-        if accepts_cleanup:
+        def run(on_cleanup: Callable[[Callable[[], None]], None]) -> None:
+            # The effect itself belongs to this owner, while lifecycle work
+            # created by one execution belongs to a disposable child. Reaktiv
+            # invokes this cleanup before rerunning the effect.
+            execution_owner = Owner(parent=self, _mount_scope=False)
+            on_cleanup(execution_owner.dispose)
 
-            def run(on_cleanup: Callable[[Callable[[], None]], None]) -> Any:  # pyright: ignore[reportRedeclaration]
-                try:
-                    with use_owner(self):
-                        return fn(on_cleanup)
-                except Exception as exc:
-                    self.handle_error(exc)
-                    return None
-
-        else:
-
-            def run() -> Any:
-                try:
-                    with use_owner(self):
-                        return fn()
-                except Exception as exc:
-                    self.handle_error(exc)
-                    return None
+            try:
+                with use_owner(execution_owner):
+                    if accepts_cleanup:
+                        result = fn(execution_owner.cleanup)
+                    else:
+                        result = fn()
+                if callable(result):
+                    execution_owner.cleanup(cast(Callable[[], None], result))
+            except Exception as exc:
+                execution_owner.handle_error(exc)
 
         effect = Effect(run)
         self.effects.append(effect)
@@ -122,6 +119,28 @@ class Owner:
         self.cleanups.append(fn)
 
     def on_mount(self, fn: Callable[[], Any]) -> None:
+        if not self._mount_scope:
+            mount_owner = self.parent
+            while mount_owner is not None and not mount_owner._mount_scope:
+                mount_owner = mount_owner.parent
+            if mount_owner is None:
+                raise RuntimeError("on_mount requires a mount owner")
+
+            def run() -> None:
+                self._run_mount(fn)
+
+            if mount_owner.mounted:
+                run()
+            else:
+                mount_owner.mounts.append(run)
+
+                def cancel() -> None:
+                    if run in mount_owner.mounts:
+                        mount_owner.mounts.remove(run)
+
+                self.cleanup(cancel)
+            return
+
         if self.mounted:
             self._run_mount(fn)
             return
