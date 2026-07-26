@@ -5,6 +5,7 @@ from typing import cast
 
 from reaktiv import Effect
 
+from taut import context
 from taut import reactive
 from taut import runtime
 
@@ -79,6 +80,113 @@ def test_memo_keeps_creation_owner_when_read_under_another_owner():
         observed_owner = memo()
 
     assert observed_owner is creation_owner
+
+
+def test_effect_execution_has_a_child_owner_with_parent_context():
+    answer = context.create_context(0)
+    parent = runtime.Owner(context={answer: 42})
+    observed = []
+
+    with runtime.use_owner(parent):
+        runtime.create_effect(
+            lambda: observed.append(
+                (
+                    runtime.current_owner(),
+                    runtime.current_owner().parent,
+                    context.use_context(answer),
+                )
+            )
+        )
+
+    execution_owner, observed_parent, value = observed[0]
+
+    assert execution_owner is not parent
+    assert observed_parent is parent
+    assert value == 42
+
+    parent.dispose()
+
+
+def test_effect_execution_cleanup_runs_before_rerun_and_on_dispose():
+    source, set_source = reactive.create_signal("first")
+    parent = runtime.Owner()
+    events = []
+
+    def track():
+        value = source()
+        events.append(f"run:{value}")
+        runtime.on_cleanup(lambda: events.append(f"cleanup:{value}"))
+
+    with runtime.use_owner(parent):
+        runtime.create_effect(track)
+
+    assert events == ["run:first"]
+
+    set_source("second")
+
+    assert events == ["run:first", "cleanup:first", "run:second"]
+
+    parent.dispose()
+
+    assert events == [
+        "run:first",
+        "cleanup:first",
+        "run:second",
+        "cleanup:second",
+    ]
+
+
+def test_effect_callback_cleanup_forms_belong_to_execution():
+    source, set_source = reactive.create_signal(0)
+    parent = runtime.Owner()
+    cleanups = []
+
+    def track(register_cleanup):
+        value = source()
+        register_cleanup(lambda: cleanups.append(("registered", value)))
+        return lambda: cleanups.append(("returned", value))
+
+    with runtime.use_owner(parent):
+        runtime.create_effect(track)
+
+    set_source(1)
+
+    assert cleanups == [("returned", 0), ("registered", 0)]
+
+    parent.dispose()
+
+    assert cleanups == [
+        ("returned", 0),
+        ("registered", 0),
+        ("returned", 1),
+        ("registered", 1),
+    ]
+
+
+def test_nested_effect_is_replaced_with_outer_execution():
+    outer, set_outer = reactive.create_signal("a")
+    inner, set_inner = reactive.create_signal(0)
+    parent = runtime.Owner()
+    events = []
+
+    def run_outer():
+        generation = outer()
+        runtime.create_effect(lambda: events.append((generation, inner())))
+
+    with runtime.use_owner(parent):
+        runtime.create_effect(run_outer)
+
+    assert events == [("a", 0)]
+
+    set_outer("b")
+    set_inner(1)
+
+    assert events == [("a", 0), ("b", 0), ("b", 1)]
+
+    parent.dispose()
+    set_inner(2)
+
+    assert events == [("a", 0), ("b", 0), ("b", 1)]
 
 
 def test_map_array_reuses_values_and_updates_index_accessors():
@@ -251,7 +359,9 @@ def test_on_tracks_only_explicit_source():
     source, set_source = reactive.create_signal("a")
     incidental, set_incidental = reactive.create_signal(0)
     events = []
-    effect = Effect(reactive.on(source, lambda value: events.append((value, incidental()))))
+    effect = Effect(
+        reactive.on(source, lambda value: events.append((value, incidental())))
+    )
 
     assert events == [("a", 0)]
 

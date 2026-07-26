@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 
 from taut import component
+from taut import reactive
 from taut import runtime
 from taut import tk
 
@@ -53,6 +54,31 @@ def test_defer_can_be_scheduled_from_on_mount():
     mount.widget.run_next_after()
 
     assert events == ["mounted"]
+
+
+def test_after_created_by_effect_is_cancelled_before_rerun():
+    value, set_value = reactive.create_signal("first")
+    events = []
+
+    @component
+    def App(props):
+        runtime.create_effect(
+            lambda: runtime.after(10, lambda current=value(): events.append(current))
+        )
+        return tk.Label(text="App")
+
+    mount = runtime.create_root(App, title="Demo")
+    first_id = next(iter(mount.widget.after_callbacks))
+
+    set_value("second")
+
+    assert first_id in mount.widget.after_cancelled
+    assert len(mount.widget.after_callbacks) == 1
+
+    mount.widget.run_next_after()
+
+    assert events == ["second"]
+    mount.dispose()
 
 
 def test_interval_repeats_until_cleanup():
