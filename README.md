@@ -102,7 +102,8 @@ The beginning of solving that problem is the `@component` decorator. In addition
 
 The next bit is stub-genning; basically a build step. Files in the working directory are scanned for component declarations and a corresponding `.pyi` file is generated, unrolling the typed prop object into a function signature.
 
-This process can be manual with `uv run taut.tk stubs .`, or you can run a watcher to do it live with `uv run taut.tk watch` (it might be brittle though).
+This process can be run manually with `uv run taut stubs .`.
+To regenerate stubs as files change, install the watcher with the `"taut.tk[watch]"` extra, then run `uv run taut watch`.
 
 There are some caveats though, as this bit is honestly harder and more involved than the actual framework to get right. It imposes some limitations on import patterns.
 
