@@ -79,23 +79,23 @@ class ProviderNode(MountedNode):
         self.fragment_children = MutableList[Node](wrap=False)
 
     def mount(self, parent: Any | None) -> Any:
-        with use_owner(self.owner):
-            child = resolve_child(self.child_source)
-            self.child = normalize_child(child)
-        self.fragment_children.replace([self.child])
-        self.widget = parent
-        self.owner.run_mounts()
+        with self._mounting():
+            with use_owner(self.owner):
+                child = resolve_child(self.child_source)
+                self.child = normalize_child(child)
+            self.fragment_children.replace([self.child])
+            self.widget = parent
+            self.owner.run_mounts()
         return parent
 
     def unmount(self) -> None:
-        if self.widget is None and self.child is None:
-            return
-        self.owner.dispose()
-        if self.child is not None:
-            self.child.unmount()
-            self.child = None
-        self.fragment_children.replace([])
-        self.widget = None
+        child = self.child
+        self.child = None
+        finalizers = [self.owner.dispose]
+        if child is not None:
+            finalizers.append(child.unmount)
+        finalizers.append(lambda: self.fragment_children.replace([]))
+        self._teardown(*finalizers)
 
 
 def Provider(context: Context[T], value: T, child: Callable[[], Any] | Any) -> ProviderNode:

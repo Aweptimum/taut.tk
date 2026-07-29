@@ -7,6 +7,8 @@ from inspect import signature
 from typing import Any
 from typing import cast
 
+from .lifecycle import LifecycleState
+from .lifecycle import run_finalizers
 from .reactive import Accessor
 from .reactive import create_signal
 from .reactive import index_array
@@ -42,10 +44,12 @@ class ShowNode(MountedNode):
         self.fragment_children = MutableList[Node](wrap=False)
 
     def mount(self, parent: Any | None) -> Any:
-        self.widget = parent
-        with use_owner(self.owner):
-            self.update()
-        self.owner.effect(self.update)
+        with self._mounting():
+            self.widget = parent
+            with use_owner(self.owner):
+                self.update()
+            if self.state is LifecycleState.ACTIVE:
+                self.owner.effect(self.update)
         return parent
 
     def update(self) -> None:
@@ -67,12 +71,13 @@ class ShowNode(MountedNode):
         self.fragment_children.replace([self.active])
 
     def unmount(self) -> None:
-        if self.active is not None:
-            self.active.unmount()
-            self.active = None
-        self.fragment_children.replace([])
-        self.owner.dispose()
-        self.widget = None
+        active = self.active
+        self.active = None
+        finalizers = [self.owner.dispose]
+        if active is not None:
+            finalizers.append(active.unmount)
+        finalizers.append(lambda: self.fragment_children.replace([]))
+        self._teardown(*finalizers)
 
 
 class _ScopedNode(MountedNode):
@@ -88,21 +93,24 @@ class _ScopedNode(MountedNode):
     def mount(self, parent: Any | None) -> Any:
         if self.disposed:
             return None
-        self.widget = parent
-        self.owner.run_mounts()
+        with self._mounting():
+            self.widget = parent
+            self.owner.run_mounts()
         return parent
 
     def unmount(self) -> None:
-        self.owner.dispose()
-        self._dispose()
+        self._teardown(self.owner.dispose, self._dispose)
 
     def _dispose(self) -> None:
         if self.disposed:
             return
         self.disposed = True
         self.widget = None
-        self.fragment_children.replace([])
-        self.rendered.unmount()
+        run_finalizers(
+            "one or more mapped row finalizers failed",
+            self.rendered.unmount,
+            lambda: self.fragment_children.replace([]),
+        )
 
 
 class ForNode(MountedNode):
@@ -127,10 +135,12 @@ class ForNode(MountedNode):
         self.fragment_children = MutableList[Node](wrap=False)
 
     def mount(self, parent: Any | None) -> Any:
-        self.widget = parent
-        with use_owner(self.owner):
-            self.update()
-        self.owner.effect(self.update)
+        with self._mounting():
+            self.widget = parent
+            with use_owner(self.owner):
+                self.update()
+            if self.state is LifecycleState.ACTIVE:
+                self.owner.effect(self.update)
         return parent
 
     def update(self) -> None:
@@ -152,12 +162,13 @@ class ForNode(MountedNode):
         return _ScopedNode(normalize_child(child), owner=owner)
 
     def unmount(self) -> None:
-        for node in reversed(self.active):
-            node.unmount()
+        active = list(reversed(self.active))
         self.active.clear()
-        self.fragment_children.replace([])
-        self.owner.dispose()
-        self.widget = None
+        self._teardown(
+            self.owner.dispose,
+            *(node.unmount for node in active),
+            lambda: self.fragment_children.replace([]),
+        )
 
 
 @dataclass
@@ -181,10 +192,12 @@ class SwitchNode(MountedNode):
         self.fragment_children = MutableList[Node](wrap=False)
 
     def mount(self, parent: Any | None) -> Any:
-        self.widget = parent
-        with use_owner(self.owner):
-            self.update()
-        self.owner.effect(self.update)
+        with self._mounting():
+            self.widget = parent
+            with use_owner(self.owner):
+                self.update()
+            if self.state is LifecycleState.ACTIVE:
+                self.owner.effect(self.update)
         return parent
 
     def update(self) -> None:
@@ -216,12 +229,13 @@ class SwitchNode(MountedNode):
         self.fragment_children.replace([self.active])
 
     def unmount(self) -> None:
-        if self.active is not None:
-            self.active.unmount()
-            self.active = None
-        self.fragment_children.replace([])
-        self.owner.dispose()
-        self.widget = None
+        active = self.active
+        self.active = None
+        finalizers = [self.owner.dispose]
+        if active is not None:
+            finalizers.append(active.unmount)
+        finalizers.append(lambda: self.fragment_children.replace([]))
+        self._teardown(*finalizers)
 
 
 class IndexNode(MountedNode):
@@ -246,10 +260,12 @@ class IndexNode(MountedNode):
         self.fragment_children = MutableList[Node](wrap=False)
 
     def mount(self, parent: Any | None) -> Any:
-        self.widget = parent
-        with use_owner(self.owner):
-            self.update()
-        self.owner.effect(self.update)
+        with self._mounting():
+            self.widget = parent
+            with use_owner(self.owner):
+                self.update()
+            if self.state is LifecycleState.ACTIVE:
+                self.owner.effect(self.update)
         return parent
 
     def update(self) -> None:
@@ -271,12 +287,13 @@ class IndexNode(MountedNode):
         return _ScopedNode(normalize_child(child), owner=owner)
 
     def unmount(self) -> None:
-        for node in reversed(self.active):
-            node.unmount()
+        active = list(reversed(self.active))
         self.active.clear()
-        self.fragment_children.replace([])
-        self.owner.dispose()
-        self.widget = None
+        self._teardown(
+            self.owner.dispose,
+            *(node.unmount for node in active),
+            lambda: self.fragment_children.replace([]),
+        )
 
 
 class DynamicNode(MountedNode):
@@ -290,19 +307,19 @@ class DynamicNode(MountedNode):
         self.fragment_children = MutableList[Node](wrap=False)
 
     def mount(self, parent: Any | None) -> Any:
-        self.widget = parent
-        with use_owner(self.owner):
-            self.update()
-        self.owner.effect(self.update)
+        with self._mounting():
+            self.widget = parent
+            with use_owner(self.owner):
+                self.update()
+            if self.state is LifecycleState.ACTIVE:
+                self.owner.effect(self.update)
         return parent
 
     def update(self) -> None:
         if self.widget is None:
             return
 
-        component = (
-            self.component_accessor() if self.component_accessor else self.component
-        )
+        component = self.component_accessor() if self.component_accessor else self.component
         if component is self.active_key:
             return
 
@@ -316,12 +333,13 @@ class DynamicNode(MountedNode):
         self.fragment_children.replace([self.active])
 
     def unmount(self) -> None:
-        if self.active is not None:
-            self.active.unmount()
-            self.active = None
-        self.fragment_children.replace([])
-        self.owner.dispose()
-        self.widget = None
+        active = self.active
+        self.active = None
+        finalizers = [self.owner.dispose]
+        if active is not None:
+            finalizers.append(active.unmount)
+        finalizers.append(lambda: self.fragment_children.replace([]))
+        self._teardown(*finalizers)
 
 
 def _call_error_fallback(
@@ -343,9 +361,7 @@ def _call_error_fallback(
             Parameter.POSITIONAL_OR_KEYWORD,
         )
     ]
-    has_varargs = any(
-        parameter.kind == Parameter.VAR_POSITIONAL for parameter in parameters
-    )
+    has_varargs = any(parameter.kind == Parameter.VAR_POSITIONAL for parameter in parameters)
     if has_varargs or len(positional) >= 2:
         return fallback(error, reset)
     return fallback()
@@ -369,10 +385,12 @@ class ErrorBoundaryNode(MountedNode):
         self.fragment_children = MutableList[Node](wrap=False)
 
     def mount(self, parent: Any | None) -> Any:
-        self.widget = parent
-        with use_owner(self.owner):
-            self.update()
-        self.owner.effect(self.update)
+        with self._mounting():
+            self.widget = parent
+            with use_owner(self.owner):
+                self.update()
+            if self.state is LifecycleState.ACTIVE:
+                self.owner.effect(self.update)
         return parent
 
     def update(self) -> None:
@@ -466,16 +484,20 @@ class ErrorBoundaryNode(MountedNode):
         self.set_error(None)
 
     def unmount_active(self) -> None:
-        if self.active is not None:
-            self.active.unmount()
-            self.active = None
+        active = self.active
+        self.active = None
         self.active_kind = None
-        self.fragment_children.replace([])
+        finalizers = []
+        if active is not None:
+            finalizers.append(active.unmount)
+        finalizers.append(lambda: self.fragment_children.replace([]))
+        run_finalizers(
+            "one or more ErrorBoundary children failed to unmount",
+            *finalizers,
+        )
 
     def unmount(self) -> None:
-        self.unmount_active()
-        self.owner.dispose()
-        self.widget = None
+        self._teardown(self.owner.dispose, self.unmount_active)
 
 
 def Show(
