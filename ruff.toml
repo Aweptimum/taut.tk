@@ -1,3 +1,5 @@
+line-length = 120
+
 [lint]
 extend-select = [
     "E401", # Multiple imports on one line
