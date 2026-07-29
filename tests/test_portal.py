@@ -3,6 +3,8 @@ from __future__ import annotations
 from typing import Any
 from typing import cast
 
+import pytest
+
 from taut import reactive
 from taut import runtime
 from taut import tk
@@ -80,6 +82,27 @@ def test_portal_close_callback_runs_with_portal_owner():
 
     assert callbacks == [portal.owner]
     assert toplevel.after_cancelled == ["after-1"]
+
+
+def test_portal_close_destroys_toplevel_when_callback_fails():
+    def fail():
+        raise RuntimeError("close failed")
+
+    mount = runtime.create_root(
+        lambda: tk.Portal(
+            lambda: tk.Label(text="Dialog"),
+            on_close=fail,
+        ),
+        title="Demo",
+    )
+    portal = cast(Any, mount.node).children[0]
+    toplevel = portal.widget
+
+    with pytest.raises(RuntimeError, match="close failed"):
+        portal.close()
+
+    assert toplevel.destroyed is True
+    assert portal.widget is None
 
 
 def test_portal_close_is_idempotent():
