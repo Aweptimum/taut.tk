@@ -2,10 +2,10 @@ import argparse
 from pathlib import Path
 
 from taut.cli.stubs import main_cli as stubby
-from taut.cli.watch import main as watcher
+from taut.cli.watch_command import main as watcher
 
 
-def main():
+def main() -> int | None:
     parser = argparse.ArgumentParser(description="taut.tk development tools.")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -29,8 +29,8 @@ def main():
     parser_watch.set_defaults(func=watcher)
 
     args = parser.parse_args()
-    args.func(args)
+    return args.func(args)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

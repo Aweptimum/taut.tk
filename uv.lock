@@ -190,6 +190,9 @@ dev = [
     { name = "pillow" },
     { name = "watchdog" },
 ]
+watch = [
+    { name = "watchdog" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -203,8 +206,9 @@ requires-dist = [
     { name = "pillow", marker = "extra == 'dev'", specifier = ">=12.2.0" },
     { name = "reaktiv", specifier = ">=0.22.0" },
     { name = "watchdog", marker = "extra == 'dev'", specifier = ">=6.0.0" },
+    { name = "watchdog", marker = "extra == 'watch'", specifier = ">=6.0.0" },
 ]
-provides-extras = ["dev"]
+provides-extras = ["dev", "watch"]
 
 [package.metadata.requires-dev]
 dev = [

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 from watchdog.events import DirCreatedEvent
 from watchdog.events import DirMovedEvent
 from watchdog.events import FileCreatedEvent
@@ -11,6 +13,46 @@ from watchdog.events import FileMovedEvent
 
 from taut.cli import stubs
 from taut.cli import watch
+from taut.cli import watch_command
+
+
+def test_watch_command_reports_missing_extra(monkeypatch, capsys):
+    def import_missing_watchdog(name, package):
+        raise ModuleNotFoundError(
+            "No module named 'watchdog'",
+            name="watchdog",
+        )
+
+    monkeypatch.setattr(watch_command, "import_module", import_missing_watchdog)
+
+    assert watch_command.main(object()) == 1
+    assert capsys.readouterr().err == (
+        'The watch command requires the optional "watch" extra. '
+        'Install it with: pip install "taut.tk[watch]"\n'
+    )
+
+
+def test_watch_command_delegates_when_extra_is_installed(monkeypatch):
+    args = object()
+    received = []
+    module = SimpleNamespace(main=lambda value: received.append(value))
+    monkeypatch.setattr(watch_command, "import_module", lambda name, package: module)
+
+    assert watch_command.main(args) is None
+    assert received == [args]
+
+
+def test_watch_command_does_not_hide_other_missing_modules(monkeypatch):
+    def import_broken_watch(name, package):
+        raise ModuleNotFoundError(
+            "No module named 'watch_backend'",
+            name="watch_backend",
+        )
+
+    monkeypatch.setattr(watch_command, "import_module", import_broken_watch)
+
+    with pytest.raises(ModuleNotFoundError, match="watch_backend"):
+        watch_command.main(object())
 
 
 def test_contains_component_def_returns_false_for_missing_file(tmp_path):
