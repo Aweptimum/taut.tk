@@ -8,6 +8,7 @@ from typing import Generic
 from typing import TypeVar
 from typing import cast
 
+from .lifecycle import rollback_on_error
 from .props import Props
 from .runtime import MountedNode
 from .runtime import Node
@@ -29,16 +30,13 @@ class ComponentNode(MountedNode):
             self.fragment_children = rendered.fragment_children
 
     def mount(self, parent: Any | None) -> Any:
-        self.widget = self.rendered.mount(parent)
-        self.owner.run_mounts()
+        with self._mounting():
+            self.widget = self.rendered.mount(parent)
+            self.owner.run_mounts()
         return self.widget
 
     def unmount(self) -> None:
-        if self.widget is None:
-            return
-        self.owner.dispose()
-        self.rendered.unmount()
-        self.widget = None
+        self._teardown(self.owner.dispose, self.rendered.unmount)
 
 
 def component(fn: Callable[[TProps], Any]) -> Callable[..., ComponentNode]:
@@ -47,11 +45,15 @@ def component(fn: Callable[[TProps], Any]) -> Callable[..., ComponentNode]:
     @wraps(fn)
     def factory(*children: Any, **props: Any) -> ComponentNode:
         owner = Owner(parent=get_current_owner())
-        component_props_values = props_with_children(props, children)
-        component_props = Props(component_props_values)
-        with use_owner(owner):
-            rendered = normalize_child(fn(cast(TProps, component_props)))
-        return ComponentNode(fn, rendered, owner=owner)
+        with rollback_on_error(
+            owner.dispose,
+            message="component construction and rollback both failed",
+        ):
+            component_props_values = props_with_children(props, children)
+            component_props = Props(component_props_values)
+            with use_owner(owner):
+                rendered = normalize_child(fn(cast(TProps, component_props)))
+            return ComponentNode(fn, rendered, owner=owner)
 
     return factory
 
@@ -68,19 +70,23 @@ class Component(Generic[TProps]):
 
     def __new__(cls, *children: Any, **props: Any) -> ComponentNode:  # type: ignore[override]
         owner = Owner(parent=get_current_owner())
-        instance = super().__new__(cls)
-        instance.props = cast(TProps, Props(props_with_children(props, children)))
-        with use_owner(owner):
-            if _accepts_no_args(instance.__init__):
-                instance.__init__()
-            elif _accepts_props_object(instance.__init__):
-                instance.__init__(instance.props)
-            else:
-                raise TypeError(
-                    f"{cls.__name__}.__init__ must accept no arguments or a props object"
-                )
-            rendered = normalize_child(instance.render())
-        return ComponentNode(instance, rendered, owner=owner)
+        with rollback_on_error(
+            owner.dispose,
+            message="component construction and rollback both failed",
+        ):
+            instance = super().__new__(cls)
+            instance.props = cast(TProps, Props(props_with_children(props, children)))
+            with use_owner(owner):
+                if _accepts_no_args(instance.__init__):
+                    instance.__init__()
+                elif _accepts_props_object(instance.__init__):
+                    instance.__init__(instance.props)
+                else:
+                    raise TypeError(
+                        f"{cls.__name__}.__init__ must accept no arguments or a props object"
+                    )
+                rendered = normalize_child(instance.render())
+            return ComponentNode(instance, rendered, owner=owner)
 
     def __init__(self, props: TProps | None = None) -> None:
         self.setup()

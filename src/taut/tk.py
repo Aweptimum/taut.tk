@@ -5,6 +5,7 @@ from collections.abc import Callable
 from typing import Any
 from typing import Unpack
 
+from .lifecycle import run_finalizers
 from .nodes import CommandWidgetNode
 from .nodes import NumericValueWidgetNode
 from .nodes import ValueWidgetNode
@@ -47,16 +48,17 @@ class RootNode(WidgetNode):
     skipped_props = {"title"}
 
     def mount(self, parent: Any | None = None) -> Any:
-        widget = super().mount(None)
-        widget.protocol("WM_DELETE_WINDOW", self.unmount)
-        if "title" in self.props:
-            accessor = self.props.prop_accessor("title")
+        with self._mounting():
+            widget = super().mount(None)
+            widget.protocol("WM_DELETE_WINDOW", self.unmount)
+            if "title" in self.props:
+                accessor = self.props.prop_accessor("title")
 
-            def apply_title() -> None:
-                if self.widget is not None:
-                    self.widget.title(accessor())
+                def apply_title() -> None:
+                    if self.widget is not None:
+                        self.widget.title(accessor())
 
-            self.owner.effect(apply_title)
+                self.owner.effect(apply_title)
         return widget
 
     def unmount(self) -> None:
@@ -71,13 +73,11 @@ class RootNode(WidgetNode):
         #         withdraw()
         #         if callable(update):
         #             update()
-        self.unmount_children()
-        self.owner.dispose()
         widget = self.widget
-        self.widget = None
+        finalizers = [self.owner.dispose, self.unmount_children]
         if widget is not None:
-            widget.quit()
-            widget.destroy()
+            finalizers.extend([widget.quit, widget.destroy])
+        self._teardown(*finalizers)
 
 
 class PortalNode(MountedNode):
@@ -95,45 +95,55 @@ class PortalNode(MountedNode):
         self.on_close = on_close
 
     def mount(self, parent: Any | None) -> Any:
-        self.widget = tk.Toplevel(parent)
-        self.owner.scheduler = TkScheduler(self.widget)
-        self.widget.protocol("WM_DELETE_WINDOW", self.close)
+        with self._mounting():
+            self.widget = tk.Toplevel(parent)
+            self.owner.scheduler = TkScheduler(self.widget)
+            self.widget.protocol("WM_DELETE_WINDOW", self.close)
 
-        if self.title is not None:
-            title = NodeProps({"title": self.title}).prop_accessor("title")
+            if self.title is not None:
+                title = NodeProps({"title": self.title}).prop_accessor("title")
 
-            def apply_title() -> None:
-                if self.widget is not None:
-                    self.widget.title(title())
+                def apply_title() -> None:
+                    if self.widget is not None:
+                        self.widget.title(title())
 
-            self.owner.effect(apply_title)
+                self.owner.effect(apply_title)
 
-        with use_owner(self.owner):
-            self.child = normalize_child(resolve_portal_child(self.child_source))
-        mount_child_tree(self.widget, self.child)
-        self.owner.run_mounts()
+            with use_owner(self.owner):
+                self.child = normalize_child(resolve_portal_child(self.child_source))
+            mount_child_tree(self.widget, self.child)
+            self.owner.run_mounts()
         return self.widget
 
     def close(self) -> None:
         if self.widget is None and self.child is None:
             return
+        finalizers = []
         if self.on_close is not None:
-            with use_owner(self.owner):
-                self.on_close()
-        if self.widget is not None or self.child is not None:
-            self.unmount()
+
+            def notify() -> None:
+                with use_owner(self.owner):
+                    assert self.on_close is not None
+                    self.on_close()
+
+            finalizers.append(notify)
+        finalizers.append(self.unmount)
+        run_finalizers(
+            "one or more portal close callbacks failed",
+            *finalizers,
+        )
 
     def unmount(self) -> None:
-        if self.widget is None and self.child is None:
-            return
-        if self.child is not None:
-            self.child.unmount()
-            self.child = None
-        self.owner.dispose()
+        child = self.child
+        self.child = None
+        finalizers = []
+        if child is not None:
+            finalizers.append(child.unmount)
+        finalizers.append(self.owner.dispose)
         widget = self.widget
-        self.widget = None
         if widget is not None:
-            widget.destroy()
+            finalizers.append(widget.destroy)
+        self._teardown(*finalizers)
 
 
 def Tk(*children: Any, **props: Unpack[TkProps]) -> RootNode:

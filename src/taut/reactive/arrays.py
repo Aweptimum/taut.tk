@@ -15,6 +15,8 @@ from typing import TypeVar
 
 from reaktiv import Signal
 
+from ..lifecycle import rollback_on_error
+from ..lifecycle import run_finalizers
 from .signals import Accessor
 from .signals import Mutator
 from .signals import create_memo
@@ -92,9 +94,7 @@ def _call_map_fn(map_fn: Callable[..., U], item: Any, index: Any) -> U:
             Parameter.POSITIONAL_OR_KEYWORD,
         )
     ]
-    has_varargs = any(
-        parameter.kind == Parameter.VAR_POSITIONAL for parameter in parameters
-    )
+    has_varargs = any(parameter.kind == Parameter.VAR_POSITIONAL for parameter in parameters)
     return map_fn(item, index) if has_varargs or len(positional) >= 2 else map_fn(item)
 
 
@@ -145,7 +145,13 @@ class _MappedArray(Generic[T, U]):
 
         next_entries: list[_MapEntry[T, U]] = []
         created: list[_MapEntry[T, U]] = []
-        try:
+        with rollback_on_error(
+            lambda: run_finalizers(
+                "one or more new map_array entries failed to roll back",
+                *(entry.owner.dispose for entry in reversed(created)),
+            ),
+            message="map_array reconciliation and rollback both failed",
+        ):
             for position, item in enumerate(items):
                 key = _map_item_key(item)
                 matches = available[key]
@@ -156,16 +162,13 @@ class _MappedArray(Generic[T, U]):
                     entry = self.create_entry(item, key, position)
                     created.append(entry)
                 next_entries.append(entry)
-        except Exception:
-            for entry in reversed(created):
-                entry.owner.dispose()
-            raise
 
-        for stale_entries in available.values():
-            for entry in stale_entries:
-                entry.owner.dispose()
-
+        stale = [entry for stale_entries in available.values() for entry in stale_entries]
         self.entries = next_entries
+        run_finalizers(
+            "one or more stale map_array entries failed to dispose",
+            *(entry.owner.dispose for entry in stale),
+        )
         return [entry.value for entry in self.entries]
 
     def create_entry(self, item: T, key: Any, position: int) -> _MapEntry[T, U]:
@@ -174,18 +177,21 @@ class _MappedArray(Generic[T, U]):
 
         owner = Owner(parent=self.owner)
         index, set_index = create_signal(position)
-        try:
+        with rollback_on_error(
+            owner.dispose,
+            message="map_array entry construction and rollback both failed",
+        ):
             with use_owner(owner):
                 value = _call_map_fn(self.map_fn, item, index)
-        except Exception:
-            owner.dispose()
-            raise
         return _MapEntry(item, key, value, owner, index, set_index)
 
     def show_fallback(self) -> list[U]:
-        for entry in reversed(self.entries):
-            entry.owner.dispose()
+        entries = list(reversed(self.entries))
         self.entries.clear()
+        run_finalizers(
+            "one or more map_array entries failed to dispose",
+            *(entry.owner.dispose for entry in entries),
+        )
 
         if self.fallback is None:
             return []
@@ -194,32 +200,38 @@ class _MappedArray(Generic[T, U]):
             from ..runtime import use_owner
 
             owner = Owner(parent=self.owner)
-            try:
+            with rollback_on_error(
+                owner.dispose,
+                message="map_array fallback construction and rollback both failed",
+            ):
                 with use_owner(owner):
                     value = self.fallback()
-            except Exception:
-                owner.dispose()
-                raise
             index, set_index = create_signal(0)
-            self.fallback_entry = _MapEntry(
-                None, ("fallback",), value, owner, index, set_index
-            )
+            self.fallback_entry = _MapEntry(None, ("fallback",), value, owner, index, set_index)
         return [self.fallback_entry.value]
 
     def dispose_fallback(self) -> None:
-        if self.fallback_entry is None:
+        fallback_entry = self.fallback_entry
+        if fallback_entry is None:
             return
-        self.fallback_entry.owner.dispose()
         self.fallback_entry = None
+        fallback_entry.owner.dispose()
 
     def dispose(self) -> None:
         if self.disposed:
             return
         self.disposed = True
-        for entry in reversed(self.entries):
-            entry.owner.dispose()
+        entries = list(reversed(self.entries))
         self.entries.clear()
-        self.dispose_fallback()
+        fallback_entry = self.fallback_entry
+        self.fallback_entry = None
+        finalizers = [entry.owner.dispose for entry in entries]
+        if fallback_entry is not None:
+            finalizers.append(fallback_entry.owner.dispose)
+        run_finalizers(
+            "one or more map_array entries failed to dispose",
+            *finalizers,
+        )
 
 
 def map_array[T, U](
@@ -295,18 +307,28 @@ class _IndexedArray(Generic[T, U]):
                 entry.set_item(item)
 
         previous_length = len(self.entries)
-        try:
+
+        def rollback_created() -> None:
+            created = list(reversed(self.entries[previous_length:]))
+            del self.entries[previous_length:]
+            run_finalizers(
+                "one or more new index_array entries failed to roll back",
+                *(entry.owner.dispose for entry in created),
+            )
+
+        with rollback_on_error(
+            rollback_created,
+            message="index_array reconciliation and rollback both failed",
+        ):
             for index in range(previous_length, len(items)):
                 self.entries.append(self.create_entry(items[index], index))
-        except Exception:
-            for entry in reversed(self.entries[previous_length:]):
-                entry.owner.dispose()
-            del self.entries[previous_length:]
-            raise
 
-        for entry in reversed(self.entries[len(items) :]):
-            entry.owner.dispose()
+        removed = list(reversed(self.entries[len(items) :]))
         del self.entries[len(items) :]
+        run_finalizers(
+            "one or more stale index_array entries failed to dispose",
+            *(entry.owner.dispose for entry in removed),
+        )
         return [entry.value for entry in self.entries]
 
     def create_entry(self, item: T, index: int) -> _IndexEntry[T, U]:
@@ -316,18 +338,21 @@ class _IndexedArray(Generic[T, U]):
         owner = Owner(parent=self.owner)
         signal = Signal(item, equal=_same_index_item)
         accessor = Accessor(signal)
-        try:
+        with rollback_on_error(
+            owner.dispose,
+            message="index_array entry construction and rollback both failed",
+        ):
             with use_owner(owner):
                 value = _call_map_fn(self.map_fn, accessor, index)
-        except Exception:
-            owner.dispose()
-            raise
         return _IndexEntry(item, value, owner, accessor, signal.set)
 
     def show_fallback(self) -> list[U]:
-        for entry in reversed(self.entries):
-            entry.owner.dispose()
+        entries = list(reversed(self.entries))
         self.entries.clear()
+        run_finalizers(
+            "one or more index_array entries failed to dispose",
+            *(entry.owner.dispose for entry in entries),
+        )
 
         if self.fallback is None:
             return []
@@ -336,29 +361,37 @@ class _IndexedArray(Generic[T, U]):
             from ..runtime import use_owner
 
             owner = Owner(parent=self.owner)
-            try:
+            with rollback_on_error(
+                owner.dispose,
+                message="index_array fallback construction and rollback both failed",
+            ):
                 with use_owner(owner):
                     value = self.fallback()
-            except Exception:
-                owner.dispose()
-                raise
             self.fallback_entry = _OwnedValue(value, owner)
         return [self.fallback_entry.value]
 
     def dispose_fallback(self) -> None:
-        if self.fallback_entry is None:
+        fallback_entry = self.fallback_entry
+        if fallback_entry is None:
             return
-        self.fallback_entry.owner.dispose()
         self.fallback_entry = None
+        fallback_entry.owner.dispose()
 
     def dispose(self) -> None:
         if self.disposed:
             return
         self.disposed = True
-        for entry in reversed(self.entries):
-            entry.owner.dispose()
+        entries = list(reversed(self.entries))
         self.entries.clear()
-        self.dispose_fallback()
+        fallback_entry = self.fallback_entry
+        self.fallback_entry = None
+        finalizers = [entry.owner.dispose for entry in entries]
+        if fallback_entry is not None:
+            finalizers.append(fallback_entry.owner.dispose)
+        run_finalizers(
+            "one or more index_array entries failed to dispose",
+            *finalizers,
+        )
 
 
 def index_array[T, U](

@@ -55,48 +55,47 @@ class WidgetNode(MountedNode):
         self.widget_type = widget_type
         self.props = NodeProps(props)
         self.layout = layout if layout is not None else {"pack": {}}
-        self.children_layout = (
-            children_layout if children_layout is not None else NativeLayout()
-        )
+        self.children_layout = children_layout if children_layout is not None else NativeLayout()
         self.mounted_children: list[Node] = []
 
     def mount(self, parent: Any | None) -> Any:
-        ctor_props: dict[str, Any] = {}
-        reactive_props: dict[str, Any] = {}
-        event_props: dict[str, Any] = {}
+        with self._mounting():
+            ctor_props: dict[str, Any] = {}
+            reactive_props: dict[str, Any] = {}
+            event_props: dict[str, Any] = {}
 
-        skipped_props = self.skipped_props | INTERNAL_KEYS | LAYOUT_KEYS
-        for name in self.props.names(skip=skipped_props):
-            if name in self.command_event_props:
-                callback = self.props.read(name)
-                ctor_props[self.command_event_props[name]] = self.owned_callback(callback)
-            elif name in EVENT_BINDINGS:
-                event_props[EVENT_BINDINGS[name]] = self.props.read(name)
-            elif self.props.is_binding(name, event=is_command_prop(name)):
-                reactive_props[name] = self.props.widget_prop_accessor(name)
-            elif is_command_prop(name):
-                command = self.props.read(name)
-                ctor_props[name] = (
-                    self.owned_callback(command) if callable(command) else command
-                )
-            else:
-                ctor_props[name] = self.props.read(name)
+            skipped_props = self.skipped_props | INTERNAL_KEYS | LAYOUT_KEYS
+            for name in self.props.names(skip=skipped_props):
+                if name in self.command_event_props:
+                    callback = self.props.read(name)
+                    ctor_props[self.command_event_props[name]] = self.owned_callback(callback)
+                elif name in EVENT_BINDINGS:
+                    event_props[EVENT_BINDINGS[name]] = self.props.read(name)
+                elif self.props.is_binding(name, event=is_command_prop(name)):
+                    reactive_props[name] = self.props.widget_prop_accessor(name)
+                elif is_command_prop(name):
+                    command = self.props.read(name)
+                    ctor_props[name] = (
+                        self.owned_callback(command) if callable(command) else command
+                    )
+                else:
+                    ctor_props[name] = self.props.read(name)
 
-        self.prepare_ctor_props(parent, ctor_props)
-        self.widget = (
-            self.widget_type(parent, **ctor_props)
-            if parent is not None
-            else self.widget_type(**ctor_props)
-        )
-        self.owner.scheduler = TkScheduler(self.widget)
-        self.apply_layout()
-        self.bind_reactive_props(reactive_props)
-        self.bind_events(event_props)
+            self.prepare_ctor_props(parent, ctor_props)
+            self.widget = (
+                self.widget_type(parent, **ctor_props)
+                if parent is not None
+                else self.widget_type(**ctor_props)
+            )
+            self.owner.scheduler = TkScheduler(self.widget)
+            self.apply_layout()
+            self.bind_reactive_props(reactive_props)
+            self.bind_events(event_props)
 
-        self.owner.effect(self.reconcile_children, accepts_cleanup=False)
-        self.owner.run_mounts()
+            self.owner.effect(self.reconcile_children, accepts_cleanup=False)
+            self.owner.run_mounts()
 
-        return self.widget
+            return self.widget
 
     def prepare_ctor_props(self, parent: Any | None, props: dict[str, Any]) -> None:
         pass

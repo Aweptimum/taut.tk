@@ -10,12 +10,16 @@ from dataclasses import field
 from inspect import signature
 from threading import Lock
 from typing import Any
+from typing import Generator
 from typing import Protocol
 from typing import TypeGuard
 from typing import cast
 
 from reaktiv import Effect
 
+from .lifecycle import LifecycleState
+from .lifecycle import rollback_on_error
+from .lifecycle import run_finalizers
 from .scheduler import CancelHandle
 from .scheduler import EventScheduler
 from .stores import MutableList
@@ -63,11 +67,11 @@ class Owner:
     effects: list[Effect] = field(default_factory=list)
     mounts: list[Callable[[], Any]] = field(default_factory=list)
     mounted: bool = False
+    state: LifecycleState = field(default=LifecycleState.ACTIVE, init=False)
     _mount_scope: bool = field(default=True, repr=False, compare=False, kw_only=True)
 
-    def effect(
-        self, fn: Callable[..., Any], *, accepts_cleanup: bool | None = None
-    ) -> Effect:
+    def effect(self, fn: Callable[..., Any], *, accepts_cleanup: bool | None = None) -> Effect:
+        self._require_active("create an effect")
         if accepts_cleanup is None:
             accepts_cleanup = len(signature(fn).parameters) >= 1
 
@@ -76,7 +80,14 @@ class Owner:
             # created by one execution belongs to a disposable child. Reaktiv
             # invokes this cleanup before rerunning the effect.
             execution_owner = Owner(parent=self, _mount_scope=False)
-            on_cleanup(execution_owner.dispose)
+
+            def dispose_execution() -> None:
+                try:
+                    execution_owner.dispose()
+                except Exception as exc:
+                    execution_owner.handle_error(exc)
+
+            on_cleanup(dispose_execution)
 
             try:
                 with use_owner(execution_owner):
@@ -90,7 +101,10 @@ class Owner:
                 execution_owner.handle_error(exc)
 
         effect = Effect(run)
-        self.effects.append(effect)
+        if self.state is LifecycleState.ACTIVE:
+            self.effects.append(effect)
+        else:
+            effect.dispose()
         return effect
 
     def handle_error(self, error: Exception) -> None:
@@ -116,15 +130,18 @@ class Owner:
         raise error
 
     def cleanup(self, fn: Callable[[], None]) -> None:
+        self._require_active("register cleanup")
         self.cleanups.append(fn)
 
     def on_mount(self, fn: Callable[[], Any]) -> None:
+        self._require_active("register an on_mount callback")
         if not self._mount_scope:
             mount_owner = self.parent
             while mount_owner is not None and not mount_owner._mount_scope:
                 mount_owner = mount_owner.parent
             if mount_owner is None:
                 raise RuntimeError("on_mount requires a mount owner")
+            mount_owner._require_active("register an on_mount callback")
 
             def run() -> None:
                 self._run_mount(fn)
@@ -147,11 +164,14 @@ class Owner:
         self.mounts.append(fn)
 
     def run_mounts(self) -> None:
+        self._require_active("run mount callbacks")
         self.mounted = True
         mounts = self.mounts
         self.mounts = []
-        for fn in mounts:
-            self._run_mount(fn)
+        run_finalizers(
+            "one or more mount callbacks failed",
+            *(lambda fn=fn: self._run_mount(fn) for fn in mounts),
+        )
 
     def _run_mount(self, fn: Callable[[], Any]) -> None:
         try:
@@ -164,20 +184,31 @@ class Owner:
             self.cleanup(cast(Callable[[], None], cleanup))
 
     def dispose(self) -> None:
-        for effect in reversed(self.effects):
-            effect.dispose()
-        self.effects.clear()
+        if self.state is not LifecycleState.ACTIVE:
+            return
 
-        for cleanup in reversed(self.cleanups):
-            cleanup()
+        self.state = LifecycleState.DISPOSING
+        effects = list(reversed(self.effects))
+        self.effects.clear()
+        cleanups = list(reversed(self.cleanups))
         self.cleanups.clear()
         self.mounts.clear()
         self.mounted = False
+        try:
+            run_finalizers(
+                "one or more owner finalizers failed",
+                *(effect.dispose for effect in effects),
+                *cleanups,
+            )
+        finally:
+            self.state = LifecycleState.DISPOSED
+
+    def _require_active(self, action: str) -> None:
+        if self.state is not LifecycleState.ACTIVE:
+            raise RuntimeError(f"cannot {action} while owner is {self.state.value}")
 
 
-_current_owner: ContextVar[Owner | None] = ContextVar(
-    "solid_tk_current_owner", default=None
-)
+_current_owner: ContextVar[Owner | None] = ContextVar("solid_tk_current_owner", default=None)
 
 
 @contextmanager
@@ -329,8 +360,10 @@ def to_ui() -> ThreadDispatcher:
             cancelled = True
             pending = list(handles)
             handles.clear()
-        for handle in pending:
-            handle.cancel()
+        run_finalizers(
+            "one or more UI callbacks failed to cancel",
+            *(handle.cancel for handle in pending),
+        )
 
     def dispatch(callback: Callable[[], Any]) -> CancelHandle:
         with lock:
@@ -367,10 +400,9 @@ def to_ui() -> ThreadDispatcher:
 class MountedNode:
     widget: Any | None = None
 
-    def __init__(
-        self, children: Iterable[Any] = (), *, owner: Owner | None = None
-    ) -> None:
+    def __init__(self, children: Iterable[Any] = (), *, owner: Owner | None = None) -> None:
         self.owner = owner if owner is not None else Owner(parent=get_current_owner())
+        self.state = LifecycleState.ACTIVE
         self.children = MutableList(
             [normalize_child(child) for child in children],
             wrap=False,
@@ -388,17 +420,45 @@ class MountedNode:
         return node
 
     def unmount_children(self) -> None:
-        for child in reversed(list(self.children)):
-            child.unmount()
-        self.children.replace([])
+        children = list(reversed(self.children))
+        run_finalizers(
+            "one or more child nodes failed to unmount",
+            *(child.unmount for child in children),
+            lambda: self.children.replace([]),
+        )
 
     def unmount(self) -> None:
-        self.unmount_children()
-        self.owner.dispose()
         widget = self.widget
-        self.widget = None
+        finalizers: list[Callable[[], object]] = [
+            self.owner.dispose,
+            self.unmount_children,
+        ]
         if widget is not None:
-            widget.destroy()
+            finalizers.append(widget.destroy)
+        self._teardown(*finalizers)
+
+    def _teardown(self, *finalizers: Callable[[], object]) -> None:
+        if self.state is not LifecycleState.ACTIVE:
+            return
+        self.state = LifecycleState.DISPOSING
+        try:
+            run_finalizers(
+                f"one or more {type(self).__name__} finalizers failed",
+                *finalizers,
+            )
+        finally:
+            self.widget = None
+            self.state = LifecycleState.DISPOSED
+
+    @contextmanager
+    def _mounting(self) -> Generator[None]:
+        if self.state is not LifecycleState.ACTIVE:
+            raise RuntimeError(f"cannot mount {type(self).__name__} while it is {self.state.value}")
+        with rollback_on_error(
+            self.unmount,
+            message=f"{type(self).__name__} mounting and rollback both failed",
+        ):
+            yield
 
 
 class FragmentNode(MountedNode):
@@ -412,17 +472,13 @@ class FragmentNode(MountedNode):
         return parent
 
     def unmount(self) -> None:
-        self.unmount_children()
-        self.owner.dispose()
-        self.widget = None
+        self._teardown(self.owner.dispose, self.unmount_children)
 
 
 def normalize_child(child: Any) -> Node:
     if hasattr(child, "mount") and hasattr(child, "unmount"):
         return child
-    if isinstance(child, Iterable) and not isinstance(
-        child, (str, bytes, bytearray, Mapping)
-    ):
+    if isinstance(child, Iterable) and not isinstance(child, (str, bytes, bytearray, Mapping)):
         return FragmentNode(child)
 
     # This is here so that VStack("Hello World!") renders
@@ -477,15 +533,19 @@ def create_root(app: Callable[[], Node] | Node, *, title: str | None = None) -> 
     from .tk import Tk
 
     root_node = Tk(title=title) if title is not None else Tk()
-    root = root_node.mount(None)
+    with rollback_on_error(
+        root_node.unmount,
+        message="root construction and rollback both failed",
+    ):
+        root = root_node.mount(None)
 
-    with use_owner(root_node.owner):
-        child = app() if callable(app) and not hasattr(app, "mount") else app
-    node = normalize_child(child)
-    expand_root_child(node)
-    root_node.children.append(node)
-    if node.widget is None:
-        node.mount(root)
+        with use_owner(root_node.owner):
+            child = app() if callable(app) and not hasattr(app, "mount") else app
+        node = normalize_child(child)
+        expand_root_child(node)
+        if node.widget is None:
+            mount_child_tree(root, node)
+        root_node.children.append(node)
     return Mount(node=root_node, widget=root)
 
 
